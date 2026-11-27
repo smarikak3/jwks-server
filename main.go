@@ -14,19 +14,27 @@ import (
 
 const databaseFile = "totally_not_my_privateKeys.db"
 
-// createServer opens the persistent database.
 func createServer() (*handlers.Server, error) {
 	return createServerWithDB(databaseFile)
 }
 
-// createServerWithDB also lets tests use a separate temporary database.
 func createServerWithDB(filename string) (*handlers.Server, error) {
 	store, err := jwks.OpenStore(filename)
 	if err != nil {
 		return nil, err
 	}
 
-	// Keep existing keys. Add replacements only when needed.
+	server := &handlers.Server{Store: store}
+	if err := server.CreateUsersTable(); err != nil {
+		store.Close()
+		return nil, fmt.Errorf("create users table: %w", err)
+	}
+
+	if err := server.CreateAuthLogsTable(); err != nil {
+		store.Close()
+		return nil, fmt.Errorf("create auth logs table: %w", err)
+	}
+
 	for _, expired := range []bool{false, true} {
 		key, err := store.GetKey(expired)
 		if err != nil && !errors.Is(err, sql.ErrNoRows) {
@@ -34,7 +42,7 @@ func createServerWithDB(filename string) (*handlers.Server, error) {
 			return nil, fmt.Errorf("check stored keys: %w", err)
 		}
 
-		// At startup, ensure a valid key lasts at least another hour.
+		// Keep an existing valid key if it lasts at least another hour.
 		if err == nil && (expired ||
 			key.ExpiresAt.Unix() >= time.Now().Add(time.Hour).Unix()) {
 			continue
@@ -57,14 +65,14 @@ func createServerWithDB(filename string) (*handlers.Server, error) {
 		}
 	}
 
-	return &handlers.Server{Store: store}, nil
+	return server, nil
 }
 
-// createMux configures the HTTP routes.
 func createMux(server *handlers.Server) *http.ServeMux {
 	mux := http.NewServeMux()
 	mux.HandleFunc("/.well-known/jwks.json", server.JWKSHandler)
-	mux.HandleFunc("/auth", server.AuthHandler)
+	mux.HandleFunc("/auth", limitAuthRequests(server.LoggedAuthHandler))
+	mux.HandleFunc("/register", server.RegisterHandler)
 	return mux
 }
 

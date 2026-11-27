@@ -1,23 +1,44 @@
 package jwks
 
 import (
+	"crypto/aes"
+	"crypto/cipher"
+	"crypto/rand"
 	"crypto/x509"
 	"database/sql"
+	"encoding/base64"
 	"encoding/pem"
 	"fmt"
+	"os"
 	"strconv"
 	"time"
 
 	_ "modernc.org/sqlite"
 )
 
-// Store manages private keys persisted in SQLite.
+// Store manages encrypted private keys persisted in SQLite.
 type Store struct {
-	DB *sql.DB
+	DB  *sql.DB
+	gcm cipher.AEAD
 }
 
-// OpenStore opens the database and creates the required table.
+// OpenStore opens the database and creates the keys table.
 func OpenStore(filename string) (*Store, error) {
+	key, err := base64.StdEncoding.DecodeString(os.Getenv("NOT_MY_KEY"))
+	if err != nil || len(key) != 32 {
+		return nil, fmt.Errorf("NOT_MY_KEY must be a base64-encoded 32-byte key")
+	}
+
+	block, err := aes.NewCipher(key)
+	if err != nil {
+		return nil, fmt.Errorf("initialize AES: %w", err)
+	}
+
+	gcm, err := cipher.NewGCM(block)
+	if err != nil {
+		return nil, fmt.Errorf("initialize AES-GCM: %w", err)
+	}
+
 	db, err := sql.Open("sqlite", filename)
 	if err != nil {
 		return nil, fmt.Errorf("open database: %w", err)
@@ -37,7 +58,7 @@ func OpenStore(filename string) (*Store, error) {
 		return nil, fmt.Errorf("create keys table: %w", err)
 	}
 
-	return &Store{DB: db}, nil
+	return &Store{DB: db, gcm: gcm}, nil
 }
 
 // Close releases the database connection.
@@ -45,7 +66,7 @@ func (s *Store) Close() error {
 	return s.DB.Close()
 }
 
-// SaveKey stores a PEM-encoded private key using SQL parameters.
+// SaveKey encrypts the private key before inserting it into SQLite.
 // The database-generated ID becomes the key's JWT kid.
 func (s *Store) SaveKey(key *Key) error {
 	data := pem.EncodeToMemory(&pem.Block{
@@ -53,9 +74,17 @@ func (s *Store) SaveKey(key *Key) error {
 		Bytes: x509.MarshalPKCS1PrivateKey(key.PrivateKey),
 	})
 
+	nonce := make([]byte, s.gcm.NonceSize())
+	if _, err := rand.Read(nonce); err != nil {
+		return fmt.Errorf("generate encryption nonce: %w", err)
+	}
+
+	// Prefix the ciphertext with the nonce so it can be read back later.
+	encrypted := s.gcm.Seal(nonce, nonce, data, nil)
+
 	result, err := s.DB.Exec(
 		"INSERT INTO keys (key, exp) VALUES (?, ?)",
-		data,
+		encrypted,
 		key.ExpiresAt.Unix(),
 	)
 	if err != nil {
@@ -71,7 +100,22 @@ func (s *Store) SaveKey(key *Key) error {
 	return nil
 }
 
-// decodeKey restores an RSA private key from a database row.
+// decryptKey opens an encrypted database record and decodes its private key.
+func (s *Store) decryptKey(id int64, data []byte, exp int64) (*Key, error) {
+	nonceSize := s.gcm.NonceSize()
+	if len(data) < nonceSize+s.gcm.Overhead() {
+		return nil, fmt.Errorf("invalid encrypted private key")
+	}
+
+	plaintext, err := s.gcm.Open(nil, data[:nonceSize], data[nonceSize:], nil)
+	if err != nil {
+		return nil, fmt.Errorf("decrypt private key: %w", err)
+	}
+
+	return decodeKey(id, plaintext, exp)
+}
+
+// decodeKey restores an RSA private key from PEM data.
 func decodeKey(id int64, data []byte, exp int64) (*Key, error) {
 	block, _ := pem.Decode(data)
 	if block == nil {
@@ -108,14 +152,12 @@ func (s *Store) GetKey(expired bool) (*Key, error) {
 	var id, exp int64
 	var data []byte
 
-	err := s.DB.QueryRow(query, time.Now().Unix()).Scan(
-		&id, &data, &exp,
-	)
+	err := s.DB.QueryRow(query, time.Now().Unix()).Scan(&id, &data, &exp)
 	if err != nil {
 		return nil, fmt.Errorf("read key: %w", err)
 	}
 
-	return decodeKey(id, data, exp)
+	return s.decryptKey(id, data, exp)
 }
 
 // ValidKeys reads all unexpired keys for the JWKS endpoint.
@@ -130,7 +172,6 @@ func (s *Store) ValidKeys() ([]*Key, error) {
 	defer rows.Close()
 
 	keys := make([]*Key, 0)
-
 	for rows.Next() {
 		var id, exp int64
 		var data []byte
@@ -139,7 +180,7 @@ func (s *Store) ValidKeys() ([]*Key, error) {
 			return nil, fmt.Errorf("read key row: %w", err)
 		}
 
-		key, err := decodeKey(id, data, exp)
+		key, err := s.decryptKey(id, data, exp)
 		if err != nil {
 			return nil, err
 		}

@@ -6,6 +6,7 @@ import (
 	"time"
 
 	"github.com/golang-jwt/jwt/v5"
+
 	"jwks-server/jwks"
 )
 
@@ -42,15 +43,29 @@ func (s *Server) JWKSHandler(w http.ResponseWriter, r *http.Request) {
 	_ = json.NewEncoder(w).Encode(response)
 }
 
-// AuthHandler mocks authentication and signs a JWT using a stored key.
+// AuthHandler signs a JWT using a stored key.
 func (s *Server) AuthHandler(w http.ResponseWriter, r *http.Request) {
+	s.authHandler(w, r, false)
+}
+
+func (s *Server) authHandler(w http.ResponseWriter, r *http.Request, logRequest bool) {
 	if r.Method != http.MethodPost {
 		w.Header().Set("Allow", http.MethodPost)
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 		return
 	}
 
-	// Any presence of this parameter selects an expired key.
+	var username string
+	if logRequest {
+		var err error
+		username, err = authUsername(w, r)
+		if err != nil {
+			http.Error(w, "invalid authentication JSON", http.StatusBadRequest)
+			return
+		}
+	}
+
+	// The presence of this parameter selects an expired key.
 	_, expired := r.URL.Query()["expired"]
 
 	key, err := s.Store.GetKey(expired)
@@ -61,9 +76,7 @@ func (s *Server) AuthHandler(w http.ResponseWriter, r *http.Request) {
 
 	now := time.Now()
 	expiration := now.Add(time.Hour)
-	if expired {
-		expiration = key.ExpiresAt
-	} else if key.ExpiresAt.Before(expiration) {
+	if expired || key.ExpiresAt.Before(expiration) {
 		expiration = key.ExpiresAt
 	}
 
@@ -82,8 +95,13 @@ func (s *Server) AuthHandler(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	if logRequest {
+		if err := s.logAuthRequest(r, username); err != nil {
+			http.Error(w, "could not log authentication request", http.StatusInternalServerError)
+			return
+		}
+	}
+
 	w.Header().Set("Content-Type", "application/json")
-	_ = json.NewEncoder(w).Encode(map[string]string{
-		"token": signedToken,
-	})
+	_ = json.NewEncoder(w).Encode(map[string]string{"token": signedToken})
 }
